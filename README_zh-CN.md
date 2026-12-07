@@ -30,7 +30,7 @@
 
 文档: <https://mmsegmentation.readthedocs.io/zh_CN/latest>
 
-[English](README.md) | 简体中文
+[English](README_MMSegmentation.md) | 简体中文
 
 </div>
 

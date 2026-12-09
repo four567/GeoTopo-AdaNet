@@ -73,7 +73,7 @@ python tools/evaluate.py configs/sentinel2/geotopo_adanet.py \
   --subset target_test --output-dir work_dirs/geotopo_adanet/target_test
 ```
 
-评估输出 `evaluation_summary.csv` 和 `evaluation_per_tile.csv`。区域指标包含 Accuracy、mIoU、mF1、mPA。岸线指标包括欧氏距离容差 **20 m（2 px）** 的 b-F1，以及逐图计算并汇总均值、中位数和有效样本数的 **HD95（m）**。仅一侧存在岸线的图块单独计为边界检测失败。
+评估输出 `evaluation_summary.csv` 和 `evaluation_per_tile.csv`。Accuracy、mIoU、mF1、mPA 先累积全部有效像素的混淆矩阵再计算。岸线指标 b-F1（欧氏距离容差 **3 px / 30 m**）、ASSD（m）、HD95（m）先逐测试图块独立计算，再对各组内有定义的图块等权求算术平均；不汇集边界点。双方无岸线的图块不计入边界均值；仅一侧有岸线时 b-F1=0，ASSD/HD95 未定义，并记录检测失败数、各指标有效图块数和无岸线图块数。详见 [评估协议](评估指标.md)。旧指标结果需重新评估，不可直接比较。
 
 ```bash
 python tools/infer_geotopo.py configs/sentinel2/geotopo_adanet.py \

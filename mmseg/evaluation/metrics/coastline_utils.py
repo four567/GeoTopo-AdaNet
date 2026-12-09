@@ -1,7 +1,7 @@
 """Numerical helpers for sea/land evaluation.
 
-This module intentionally depends only on NumPy so the metric definitions can
-be unit-tested without constructing an MMSegmentation runner.
+This module depends on NumPy and SciPy and can be unit-tested without
+constructing an MMSegmentation runner.
 """
 
 from typing import Dict, Tuple
@@ -161,8 +161,8 @@ def boundary_f1_counts(prediction: np.ndarray,
 
     A predicted boundary pixel is correct when it lies within the configured
     Chebyshev radius of a GT boundary, and vice versa for boundary recall.
-    Returning counts allows dataset-level Boundary F1 to be computed from all
-    pixels instead of averaging unstable per-tile scores.
+    This legacy Chebyshev helper is retained for compatibility; paper evaluation
+    uses Euclidean distances and tile_boundary_metrics instead.
     """
     prediction = np.asarray(prediction)
     target = np.asarray(target)
@@ -190,8 +190,8 @@ def boundary_distance_samples(
 
     The first array contains prediction-to-GT distances and the second
     contains GT-to-prediction distances, both in pixels.  Keeping directed
-    samples separate lets grouped HD95 use the standard symmetric definition:
-    the maximum of the two directed 95th percentiles.
+    samples separate lets per-tile HD95 use the maximum of the two directed
+    95th percentiles.
 
     If only one mask has a coastline, every point on that coastline receives
     an infinite distance.  If neither has a coastline, both arrays are empty;
@@ -243,7 +243,7 @@ def _percentile_with_infinity(values: np.ndarray,
 
 def hd95_from_distances(pred_to_gt: np.ndarray,
                         gt_to_pred: np.ndarray) -> float:
-    """Return symmetric HD95 from pooled directed boundary distances."""
+    """Return symmetric HD95 from a single tile's directed boundary distances."""
     pred_to_gt = np.asarray(pred_to_gt)
     gt_to_pred = np.asarray(gt_to_pred)
     if pred_to_gt.size == 0 and gt_to_pred.size == 0:
@@ -263,3 +263,53 @@ def boundary_hd95(prediction: np.ndarray,
     """Return symmetric 95th-percentile coastline distance in pixels."""
     distances = boundary_distance_samples(prediction, target, ignore_index)
     return hd95_from_distances(*distances)
+
+
+
+def tile_boundary_metrics(pred_to_gt: np.ndarray,
+                          gt_to_pred: np.ndarray,
+                          boundary_tolerance: int = 3,
+                          pixel_size_m: float = 10.) -> Dict[str, float]:
+    """Compute independent shoreline scores for one tile.
+
+    Both empty: no observable shoreline; all three scores are undefined.
+    One empty: b-F1 is zero; distance scores are undefined (no counterpart).
+    Undefined values are NaN and each summary reports valid tile counts.
+    ASSD weights individual points equally within the tile.
+    """
+    if (not np.isfinite(boundary_tolerance) or boundary_tolerance < 0
+            or not np.isfinite(pixel_size_m) or pixel_size_m <= 0):
+        raise ValueError('Invalid boundary tolerance or pixel size.')
+    p, g = np.asarray(pred_to_gt), np.asarray(gt_to_pred)
+    nan = float('nan')
+    if not p.size and not g.size:
+        return dict(bF1=nan, ASSD_m=nan, HD95_m=nan)
+    if not p.size or not g.size:
+        return dict(bF1=0., ASSD_m=nan, HD95_m=nan)
+    precision = float(np.mean(p <= boundary_tolerance))
+    recall = float(np.mean(g <= boundary_tolerance))
+    f1 = (200 * precision * recall / (precision + recall)
+          if precision + recall else 0.)
+    assd = ((p.sum(dtype=np.float64) + g.sum(dtype=np.float64))
+            / (p.size + g.size))
+    return dict(bF1=f1, ASSD_m=float(assd * pixel_size_m),
+                HD95_m=hd95_from_distances(p, g) * pixel_size_m)
+
+
+def summarize_tile_boundaries(rows) -> Dict[str, float]:
+    """Equal weight per eligible tile; never pool boundary points."""
+    def finite(key):
+        return [float(row[key]) for row in rows if np.isfinite(row[key])]
+
+    def mean(values):
+        return float(np.mean(values)) if values else float('nan')
+
+    f1, assd, hd95 = (finite(key) for key in ('bF1', 'ASSD_m', 'HD95_m'))
+    failures = sum(bool(row['boundary_failure']) for row in rows)
+    return dict(bF1=mean(f1), ASSD_m_mean=mean(assd),
+                HD95_m_mean=mean(hd95),
+                HD95_m_median=float(np.median(hd95)) if hd95 else float('nan'),
+                bF1_count=len(f1), ASSD_count=len(assd), HD95_count=len(hd95),
+                boundary_tiles=len(f1), boundary_failures=failures,
+                boundary_failure_rate=failures / len(f1) if f1 else float('nan'),
+                no_boundary_tiles=len(rows) - len(f1))

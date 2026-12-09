@@ -12,39 +12,47 @@ from mmengine.evaluator import BaseMetric
 
 from mmseg.registry import METRICS
 
-from .coastline_utils import (boundary_distance_samples, boundary_f1_counts,
-                              confusion_matrix, hd95_from_distances,
-                              metrics_from_confusion)
+from .coastline_utils import (boundary_distance_samples, confusion_matrix,
+                              metrics_from_confusion, summarize_tile_boundaries,
+                              tile_boundary_metrics)
 
 
 @METRICS.register_module()
 class CoastlineMetric(BaseMetric):
     """Compute global sea/land metrics and write grouped/per-tile CSV files.
 
-    All summary metrics are computed from counts accumulated over each
-    complete group, rather than by averaging per-tile scores.
+    Pixel metrics use accumulated confusion matrices. Shoreline metrics
+    are arithmetic means of independent per-tile scores.
     """
 
     default_prefix = None
     SUMMARY_FIELDS = (
         'group_type', 'group', 'Accuracy', 'mIoU', 'mF1', 'Boundary_F1',
-        'b-F1', 'mPA', 'HD95', 'valid_pixels')
+        'b-F1', 'mPA', 'ASSD', 'HD95', 'valid_pixels', 'bF1_count',
+        'ASSD_count', 'HD95_count', 'boundary_tiles', 'boundary_failures',
+        'boundary_failure_rate', 'no_boundary_tiles', 'tiles')
     TILE_FIELDS = (
         'tile_id', 'scene', 'region', 'cloud', 'Accuracy', 'mIoU', 'mF1',
-        'Boundary_F1', 'b-F1', 'mPA', 'HD95', 'valid_pixels')
+        'Boundary_F1', 'b-F1', 'mPA', 'ASSD', 'HD95', 'valid_pixels',
+        'bF1_count', 'ASSD_count', 'HD95_count', 'boundary_tiles',
+        'boundary_failures', 'boundary_failure_rate', 'no_boundary_tiles', 'tiles')
 
     def __init__(self,
                  boundary_tolerance: int = 3,
                  ignore_index: int = 255,
                  output_dir: str = 'work_dirs/sentinel2_test',
                  collect_device: str = 'cpu',
-                 prefix: str = None) -> None:
+                 prefix: str = None,
+                 pixel_size_m: float = 10.) -> None:
         super().__init__(collect_device=collect_device, prefix=prefix)
         if boundary_tolerance < 0:
             raise ValueError('boundary_tolerance must be non-negative.')
         self.boundary_tolerance = boundary_tolerance
         self.ignore_index = ignore_index
         self.output_dir = output_dir
+        if not np.isfinite(pixel_size_m) or pixel_size_m <= 0:
+            raise ValueError('pixel_size_m must be positive and finite.')
+        self.pixel_size_m = pixel_size_m
 
     @staticmethod
     def _meta(data_sample, key: str, default: str = '') -> str:
@@ -62,26 +70,16 @@ class CoastlineMetric(BaseMetric):
             matrix, valid_pixels = confusion_matrix(
                 prediction, target, num_classes=2,
                 ignore_index=self.ignore_index)
-            matched_pred, total_pred, matched_gt, total_gt = (
-                boundary_f1_counts(
-                    prediction,
-                    target,
-                    boundary_tolerance=self.boundary_tolerance,
-                    ignore_index=self.ignore_index))
-            pred_to_gt_distances, gt_to_pred_distances = (
-                boundary_distance_samples(
-                    prediction, target, ignore_index=self.ignore_index))
-
+            pred_dist, gt_dist = boundary_distance_samples(
+                prediction, target, ignore_index=self.ignore_index)
+            boundary = tile_boundary_metrics(
+                pred_dist, gt_dist, self.boundary_tolerance, self.pixel_size_m)
             self.results.append(
                 dict(
                     confusion=matrix,
                     valid_pixels=valid_pixels,
-                    matched_pred=matched_pred,
-                    total_pred=total_pred,
-                    matched_gt=matched_gt,
-                    total_gt=total_gt,
-                    pred_to_gt_distances=pred_to_gt_distances,
-                    gt_to_pred_distances=gt_to_pred_distances,
+                    boundary_failure=bool(pred_dist.size) != bool(gt_dist.size),
+                    **boundary,
                     tile_id=self._meta(data_sample, 'tile_id',
                                        osp.splitext(
                                            osp.basename(
@@ -95,41 +93,20 @@ class CoastlineMetric(BaseMetric):
 
     @staticmethod
     def _computed_row(items: Sequence[dict]) -> Dict[str, float]:
-        if not items:
-            return dict(
-                Accuracy=float('nan'),
-                mIoU=float('nan'),
-                mF1=float('nan'),
-                Boundary_F1=float('nan'),
-                **{'b-F1': float('nan')},
-                mPA=float('nan'),
-                HD95=float('nan'),
-                valid_pixels=0)
-        matrix = np.sum([item['confusion'] for item in items], axis=0)
+        matrix = np.zeros((2, 2), dtype=np.int64)
+        for item in items:
+            matrix += item['confusion']
         metrics = metrics_from_confusion(matrix)
-        matched_pred = sum(item['matched_pred'] for item in items)
-        total_pred = sum(item['total_pred'] for item in items)
-        matched_gt = sum(item['matched_gt'] for item in items)
-        total_gt = sum(item['total_gt'] for item in items)
-        if total_pred == 0 and total_gt == 0:
-            boundary_f1 = 100.0
-        elif total_pred == 0 or total_gt == 0:
-            boundary_f1 = 0.0
-        else:
-            precision = matched_pred / total_pred
-            recall = matched_gt / total_gt
-            boundary_f1 = (2 * precision * recall / (precision + recall) *
-                           100 if precision + recall > 0 else 0.0)
-        metrics['Boundary_F1'] = boundary_f1
-        # Keep the historical column while exposing the requested paper name.
-        metrics['b-F1'] = boundary_f1
-        pred_to_gt_distances = np.concatenate(
-            [item['pred_to_gt_distances'] for item in items])
-        gt_to_pred_distances = np.concatenate(
-            [item['gt_to_pred_distances'] for item in items])
-        metrics['HD95'] = hd95_from_distances(pred_to_gt_distances,
-                                              gt_to_pred_distances)
+        boundary = summarize_tile_boundaries(items)
+        metrics['Boundary_F1'] = metrics['b-F1'] = boundary['bF1']
+        # Historical distance column names retained; both now report metres.
+        metrics['ASSD'] = boundary['ASSD_m_mean']
+        metrics['HD95'] = boundary['HD95_m_mean']
+        for key in ('bF1_count', 'ASSD_count', 'HD95_count', 'boundary_tiles',
+                    'boundary_failures', 'boundary_failure_rate', 'no_boundary_tiles'):
+            metrics[key] = boundary[key]
         metrics['valid_pixels'] = sum(item['valid_pixels'] for item in items)
+        metrics['tiles'] = len(items)
         return metrics
 
     @staticmethod
@@ -188,5 +165,7 @@ class CoastlineMetric(BaseMetric):
 
         overall = summary_rows[0]
         return OrderedDict((key, overall[key]) for key in (
-            'Accuracy', 'mIoU', 'mF1', 'Boundary_F1', 'b-F1', 'mPA', 'HD95',
-            'valid_pixels'))
+            'Accuracy', 'mIoU', 'mF1', 'Boundary_F1', 'b-F1', 'mPA', 'ASSD', 'HD95',
+            'valid_pixels', 'bF1_count', 'ASSD_count', 'HD95_count',
+            'boundary_tiles', 'boundary_failures', 'boundary_failure_rate',
+            'no_boundary_tiles', 'tiles'))

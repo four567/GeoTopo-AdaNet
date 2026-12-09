@@ -1,4 +1,4 @@
-"""GeoTopo paper §5.2: Euclidean b-F1 and per-tile metre HD95."""
+"""GeoTopo paper §5.2: Global pixel metrics and tile-mean shoreline metrics."""
 
 import csv
 from pathlib import Path
@@ -8,17 +8,20 @@ from mmengine.evaluator import BaseMetric
 
 from mmseg.registry import METRICS
 from .coastline_utils import (boundary_distance_samples, confusion_matrix,
-                              hd95_from_distances, metrics_from_confusion)
+                              metrics_from_confusion, summarize_tile_boundaries,
+                              tile_boundary_metrics)
 
 
 @METRICS.register_module()
 class GeoTopoMetric(BaseMetric):
     default_prefix = None
 
-    def __init__(self, output_dir=None, cloud_groups=True):
+    def __init__(self, output_dir=None, cloud_groups=True,
+                 boundary_tolerance=3):
         super().__init__(collect_device='cpu')
         self.output_dir = output_dir
         self.cloud_groups = cloud_groups
+        self.boundary_tolerance = boundary_tolerance
 
     def process(self, data_batch, data_samples):
         for sample in data_samples:
@@ -27,38 +30,27 @@ class GeoTopoMetric(BaseMetric):
             matrix, valid = confusion_matrix(pred, gt)
             pred_dist, gt_dist = boundary_distance_samples(pred, gt)
             pred_n, gt_n = pred_dist.size, gt_dist.size
-            both = bool(pred_n and gt_n)
             pixel_size = sample.get('pixel_size_m', None)
             if pixel_size != 10.:
                 raise ValueError('GeoTopoMetric requires verified 10 m pixels.')
+            boundary = tile_boundary_metrics(pred_dist, gt_dist,
+                                             self.boundary_tolerance, pixel_size)
             self.results.append(dict(
                 tile_id=sample.get('tile_id', ''), region=sample.get('region', ''),
                 cloud_fraction=sample.get('cloud_fraction', None),
                 confusion=matrix, valid_pixels=valid,
                 pred_boundary=int(pred_n), gt_boundary=int(gt_n),
-                matched_pred=int((pred_dist <= 20. / pixel_size).sum()),
-                matched_gt=int((gt_dist <= 20. / pixel_size).sum()),
+                matched_pred=int((pred_dist <= self.boundary_tolerance).sum()),
+                matched_gt=int((gt_dist <= self.boundary_tolerance).sum()),
                 boundary_failure=bool(pred_n) != bool(gt_n),
-                HD95_m=hd95_from_distances(pred_dist, gt_dist) * pixel_size if both else None))
+                **boundary))
 
     @staticmethod
     def _summarize(rows):
         region_metrics = metrics_from_confusion(sum(row['confusion'] for row in rows))
-        pred_n = sum(row['pred_boundary'] for row in rows)
-        gt_n = sum(row['gt_boundary'] for row in rows)
-        p = sum(row['matched_pred'] for row in rows) / pred_n if pred_n else 0.
-        r = sum(row['matched_gt'] for row in rows) / gt_n if gt_n else 0.
-        any_boundary = sum(bool(row['pred_boundary'] or row['gt_boundary']) for row in rows)
-        failures = sum(row['boundary_failure'] for row in rows)
-        hd = [row['HD95_m'] for row in rows if row['HD95_m'] is not None]
-        return dict(**region_metrics,
-                    bF1=200 * p * r / (p + r) if p + r else (0. if any_boundary else float('nan')),
-                    HD95_m_median=float(np.median(hd)) if hd else float('nan'),
-                    HD95_m_mean=float(np.mean(hd)) if hd else float('nan'),
-                    HD95_count=len(hd), boundary_tiles=any_boundary,
-                    boundary_failures=failures,
-                    boundary_failure_rate=failures / any_boundary if any_boundary else float('nan'),
-                    valid_pixels=sum(row['valid_pixels'] for row in rows), tiles=len(rows))
+        return dict(**region_metrics, **summarize_tile_boundaries(rows),
+                    valid_pixels=sum(row['valid_pixels'] for row in rows),
+                    tiles=len(rows))
 
     @staticmethod
     def _group(value):
@@ -92,7 +84,7 @@ class GeoTopoMetric(BaseMetric):
                                          **self._summarize(rows)))
             per_tile = ('tile_id', 'region', 'cloud_fraction', 'valid_pixels',
                         'pred_boundary', 'gt_boundary', 'matched_pred', 'matched_gt',
-                        'boundary_failure', 'HD95_m')
+                        'boundary_failure', 'bF1', 'ASSD_m', 'HD95_m')
             with (output / 'evaluation_per_tile.csv').open('w', newline='') as handle:
                 writer = csv.DictWriter(handle, fieldnames=per_tile, extrasaction='ignore')
                 writer.writeheader()
